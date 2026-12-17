@@ -7,6 +7,8 @@ package sqltool_test
 import (
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -434,4 +436,64 @@ func requireFileEqual(t *testing.T, d migrate.Dir, name, contents string) {
 	c, err := fs.ReadFile(d, name)
 	require.NoError(t, err)
 	require.Equal(t, contents, string(c))
+}
+
+func TestScanners_PragmaSubstring(t *testing.T) {
+	// Lines that merely contain a pragma keyword must not be mistaken for pragmas.
+	const goose = `-- +goose Up
+-- +goose StatementBegin
+COMMENT ON TABLE t IS 'Goes Down here.';
+-- +goose StatementEnd
+-- +goose StatementBegin
+COMMENT ON TABLE t IS 'See StatementBegin and StatementEnd.';
+-- +goose StatementEnd
+
+-- +goose Down
+DROP TABLE t;
+`
+	const dbmate = `-- migrate:up
+COMMENT ON TABLE t IS 'Goes down here.';
+COMMENT ON COLUMN t.id IS 'Top-down identifier.';
+
+-- migrate:down
+DROP TABLE t;
+`
+	for _, tt := range []struct {
+		name  string
+		new   func(string) (migrate.Dir, error)
+		sql   string
+		stmts []string
+	}{
+		{
+			name: "goose",
+			new:  func(p string) (migrate.Dir, error) { return sqltool.NewGooseDir(p) },
+			sql:  goose,
+			stmts: []string{
+				"COMMENT ON TABLE t IS 'Goes Down here.';",
+				"COMMENT ON TABLE t IS 'See StatementBegin and StatementEnd.';",
+			},
+		},
+		{
+			name: "dbmate",
+			new:  func(p string) (migrate.Dir, error) { return sqltool.NewDBMateDir(p) },
+			sql:  dbmate,
+			stmts: []string{
+				"COMMENT ON TABLE t IS 'Goes down here.';",
+				"COMMENT ON COLUMN t.id IS 'Top-down identifier.';",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(p, "1_init.sql"), []byte(tt.sql), 0600))
+			d, err := tt.new(p)
+			require.NoError(t, err)
+			files, err := d.Files()
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			stmts, err := files[0].Stmts()
+			require.NoError(t, err)
+			require.Equal(t, tt.stmts, stmts)
+		})
+	}
 }
